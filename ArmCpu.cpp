@@ -195,7 +195,7 @@ class ArmCpu : public IOCPU {
   static void idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *timeout);
   static boolean_t psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void));
   static void psciIdleResume (cpu_id_t cpu);
-  void restoreGicAfterPowerdown (uint64_t *rewakes);
+  bool restoreGicAfterPowerdown (uint64_t *rewakes);
   void sleepDeepFinish (void);
 public:
   IOService *probe (IOService *provider, SInt32 *score) override;
@@ -395,21 +395,26 @@ enum BootGicSuspendResult {
   BootGicRollbackTimeout = -2,
 };
 
-static bool wakeBootGicFromPowerdown (uintptr_t redistAddr)
+static bool wakeRedistributorWaker (uintptr_t redistAddr)
 {
-  if (redistAddr != 0 && !armcpu_sleep_waker_is_awake (read32 (redistAddr, 0x14))) {
-    const uint32_t waker = read32 (redistAddr, 0x14);
-    if ((waker & 2U) != 0) {
-      // GICv3 spec: software MUST NOT clear ProcessorSleep while ChildrenAsleep == 0.
-      if (!armcpu_sleep_waker_can_clear_sleep (waker) && !waitSet (redistAddr, 0x14, 4U)) {
-        return false;
-      }
-      write32 (redistAddr, 0x14, read32 (redistAddr, 0x14) & ~2U);
-      __asm__ volatile ("dsb sy" ::: "memory");
-    }
-    if (!waitClear (redistAddr, 0x14, 6U) || !armcpu_sleep_waker_is_awake (read32 (redistAddr, 0x14))) {
+  if (redistAddr == 0) { return false; }
+  const uint32_t waker = read32 (redistAddr, 0x14);
+  if (armcpu_sleep_waker_is_awake (waker)) { return true; }
+  if ((waker & 2U) != 0) {
+    // GICv3 spec: software MUST NOT clear ProcessorSleep while ChildrenAsleep == 0.
+    if (!armcpu_sleep_waker_can_clear_sleep (waker) && !waitSet (redistAddr, 0x14, 4U)) {
       return false;
     }
+    write32 (redistAddr, 0x14, read32 (redistAddr, 0x14) & ~2U);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
+  return waitClear (redistAddr, 0x14, 6U) && armcpu_sleep_waker_is_awake (read32 (redistAddr, 0x14));
+}
+
+static bool wakeBootGicFromPowerdown (uintptr_t redistAddr)
+{
+  if (redistAddr != 0 && !wakeRedistributorWaker (redistAddr)) {
+    return false;
   }
   uint64_t gval = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (gval) : "memory");
@@ -687,8 +692,7 @@ bool ArmCpu::wakeRedistributor (bool local)
     offset += gRedistStride != 0 ? gRedistStride : ((typer & 2) != 0 ? 0x40000 : 0x20000);
   }
   if (redist == 0) { return false; }
-  write32 (redist, 0x14, read32 (redist, 0x14) & ~2U);
-  if (!waitClear (redist, 0x14, 4)) { return false; }
+  if (!wakeRedistributorWaker (redist)) { return false; }
   uintptr_t sgi = redist + 0x10000;
   write32 (sgi, 0x180, 0xffffffff);
   write32 (sgi, 0x80, 0xffffffff);
@@ -1317,18 +1321,22 @@ void ArmCpu::psciIdleResume (cpu_id_t cpu)
   armcpu_psci_core &pc = gPsciCore[id];
   armcpu_psci_note_resume (&pc);
   uint64_t rewakes = pc.gicr_rewakes;
-  self->restoreGicAfterPowerdown (&rewakes);
+  if (!self->restoreGicAfterPowerdown (&rewakes)) {
+    pc.errors = pc.errors + 1;
+    pc.last_err = -1;
+    if (pc.consec_errors < ARMCPU_PSCI_MAX_CONSEC_ERRORS) { pc.consec_errors = pc.consec_errors + 1; }
+    if (pc.consec_errors >= ARMCPU_PSCI_MAX_CONSEC_ERRORS) { pc.disarmed = 1; }
+  }
   pc.gicr_rewakes = rewakes;
 }
 
 // A core back through the reset vector after a PSCI power-down: its redistributor awake with SGIs and PPIs on, and its CPU interface on.
-void ArmCpu::restoreGicAfterPowerdown (uint64_t *rewakes)
+bool ArmCpu::restoreGicAfterPowerdown (uint64_t *rewakes)
 {
-  if (skipGic) { return; }
+  if (skipGic) { return true; }
   if (redist != 0) {
-    if ((read32 (redist, 0x14) & 6U) != 0) {
-      write32 (redist, 0x14, read32 (redist, 0x14) & ~2U);
-      (void)waitClear (redist, 0x14, 4U);
+    if (!armcpu_sleep_waker_is_awake (read32 (redist, 0x14))) {
+      if (!wakeRedistributorWaker (redist)) { return false; }
       *rewakes = *rewakes + 1;
     }
     uintptr_t sgi = redist + 0x10000;
@@ -1357,6 +1365,7 @@ void ArmCpu::restoreGicAfterPowerdown (uint64_t *rewakes)
   __asm__ volatile ("msr icc_bpr1_el1, %0" :: "r" (value) : "memory");
   value = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
+  return true;
 }
 
 void ArmCpu::interrupt (void)
@@ -2001,7 +2010,10 @@ void ArmCpu::sleepDeepFinish (void)
   (void)waitClear (gDist, 0, 1U << 31);
   for (unsigned w = 1; w < words; w++) { if (gSleepDeep->saved[w] != 0) { write32 (gDist, 0x100 + 4 * w, gSleepDeep->saved[w]); } }
   uint64_t rewakes = 0;
-  restoreGicAfterPowerdown (&rewakes);
+  if (!restoreGicAfterPowerdown (&rewakes)) {
+    armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1;
+    armcpu_sleep_deep[ArmcpuDeepLastRc] = static_cast<uint32_t> (-1);
+  }
   st.last_intid = source;
   st.last_reason = ArmcpuWakePowerdown;
   st.asleep_ticks = counter () - gSleepDeep->start;
