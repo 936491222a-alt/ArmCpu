@@ -1326,7 +1326,6 @@ void ArmCpu::psciIdleResume (cpu_id_t cpu)
   if (self == nullptr || gPsciCore == nullptr) { return; }
   const uint32_t id = self->logicalId & ARMCPU_SMP_SLOT_MASK;
   armcpu_psci_core &pc = gPsciCore[id];
-  armcpu_psci_note_resume (&pc);
   uint64_t rewakes = pc.gicr_rewakes;
   const bool gicOk = self->restoreGicAfterPowerdown (&rewakes);
   pc.gicr_rewakes = rewakes;
