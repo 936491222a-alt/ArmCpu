@@ -164,13 +164,29 @@ static inline void armcpu_psci_note_inline(struct armcpu_psci_core *c, int32_t r
     }
 }
 
-static inline void armcpu_psci_note_resume(struct armcpu_psci_core *c)
+static inline void armcpu_psci_note_resume_ex(struct armcpu_psci_core *c, int gic_ok)
 {
     if (c->in_flight != 0u) {
         c->in_flight = 0u;
-        c->powerdowns = c->powerdowns + 1u;
-        c->consec_errors = 0u;
+        if (gic_ok) {
+            c->powerdowns = c->powerdowns + 1u;
+            c->consec_errors = 0u;
+        } else {
+            c->errors = c->errors + 1u;
+            c->last_err = -1;
+            if (c->consec_errors < ARMCPU_PSCI_MAX_CONSEC_ERRORS) {
+                c->consec_errors = c->consec_errors + 1u;
+            }
+            if (c->consec_errors >= ARMCPU_PSCI_MAX_CONSEC_ERRORS) {
+                c->disarmed = 1u;
+            }
+        }
     }
+}
+
+static inline void armcpu_psci_note_resume(struct armcpu_psci_core *c)
+{
+    armcpu_psci_note_resume_ex(c, 1);
 }
 
 // The core set in_flight and then found a debugger rendezvous open: it stays in WFI instead, so the sender, which may already be

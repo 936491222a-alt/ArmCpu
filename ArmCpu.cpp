@@ -196,7 +196,7 @@ class ArmCpu : public IOCPU {
   static boolean_t psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void));
   static void psciIdleResume (cpu_id_t cpu);
   bool restoreGicAfterPowerdown (uint64_t *rewakes);
-  void sleepDeepFinish (void);
+  bool sleepDeepFinish (void);
 public:
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
@@ -1086,7 +1086,14 @@ void ArmCpu::initCPU (bool boot)
     // The boot core back from platform sleep (arm_init_cpu's wake path): its CPU interface and timer on again. The distributor kept its
     // configuration; sleepBootWait put its enables back before returning, or, when its deep wait powered the core down and it came
     // back through the reset vector, sleepDeepFinish does that here first.
-    if (__atomic_exchange_n (&gSleepDeepPending, 0U, __ATOMIC_ACQ_REL) != 0U) { sleepDeepFinish (); }
+    if (__atomic_exchange_n (&gSleepDeepPending, 0U, __ATOMIC_ACQ_REL) != 0U) {
+      if (!sleepDeepFinish ()) {
+        // Fail closed: redistributor recovery timed out; keep GIC/timer/self-IPI disabled and avoid marking CPU running.
+        IOLog ("ArmCpu: sleepDeepFinish GIC restore failed, parking boot core\n");
+        enableCPUTimeBase (false);
+        parkCore ();
+      }
+    }
     if (!skipGic) {
       enableGic ();
       if (gSpiIpi) { configureBootSpiIpis (gDist); }
@@ -1321,13 +1328,14 @@ void ArmCpu::psciIdleResume (cpu_id_t cpu)
   armcpu_psci_core &pc = gPsciCore[id];
   armcpu_psci_note_resume (&pc);
   uint64_t rewakes = pc.gicr_rewakes;
-  if (!self->restoreGicAfterPowerdown (&rewakes)) {
-    pc.errors = pc.errors + 1;
-    pc.last_err = -1;
-    if (pc.consec_errors < ARMCPU_PSCI_MAX_CONSEC_ERRORS) { pc.consec_errors = pc.consec_errors + 1; }
-    if (pc.consec_errors >= ARMCPU_PSCI_MAX_CONSEC_ERRORS) { pc.disarmed = 1; }
-  }
+  const bool gicOk = self->restoreGicAfterPowerdown (&rewakes);
   pc.gicr_rewakes = rewakes;
+  armcpu_psci_note_resume_ex (&pc, gicOk ? 1 : 0);
+  if (!gicOk) {
+    pc.disarmed = 1;
+    self->enableCPUTimeBase (false);
+    parkCore ();
+  }
 }
 
 // A core back through the reset vector after a PSCI power-down: its redistributor awake with SGIs and PPIs on, and its CPU interface on.
@@ -1973,7 +1981,7 @@ static void sleepBootWait (void)
 
 // The boot core back from a deep wait's power-down (arm_init_cpu's wake path, from initCPU): what sleepBootWait does after its loop, with
 // the wake source read from the distributor's pending bits, then the redistributor and CPU interface as after a runtime PSCI power-down.
-void ArmCpu::sleepDeepFinish (void)
+bool ArmCpu::sleepDeepFinish (void)
 {
   volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
   const struct armcpu_sleep_board *board = __atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
@@ -2010,7 +2018,8 @@ void ArmCpu::sleepDeepFinish (void)
   (void)waitClear (gDist, 0, 1U << 31);
   for (unsigned w = 1; w < words; w++) { if (gSleepDeep->saved[w] != 0) { write32 (gDist, 0x100 + 4 * w, gSleepDeep->saved[w]); } }
   uint64_t rewakes = 0;
-  if (!restoreGicAfterPowerdown (&rewakes)) {
+  const bool gicRestored = restoreGicAfterPowerdown (&rewakes);
+  if (!gicRestored) {
     armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1;
     armcpu_sleep_deep[ArmcpuDeepLastRc] = static_cast<uint32_t> (-1);
   }
@@ -2022,7 +2031,9 @@ void ArmCpu::sleepDeepFinish (void)
     void (*resumeTick) (void) = __atomic_load_n (&gSleepTickResume, __ATOMIC_ACQUIRE);
     if (resumeTick != nullptr) { resumeTick (); }
   }
+  if (!gicRestored) { return false; }
   st.phase = 5;
+  return true;
 }
 
 static void armcpuPlatformSleep (boolean_t bootCpu)

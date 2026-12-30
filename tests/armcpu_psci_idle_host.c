@@ -167,6 +167,18 @@ static void test_accounting_and_auto_disarm(void)
         armcpu_psci_note_inline(&c, -3);
     }
     CHECK(c.disarmed == 0u && c.last_err == -3);
+
+    // GIC restore failures during PSCI power-down resume accumulate consec_errors and disarm without resetting streak.
+    struct armcpu_psci_core gicFail;
+    memset(&gicFail, 0, sizeof gicFail);
+    for (unsigned i = 0; i < ARMCPU_PSCI_MAX_CONSEC_ERRORS; ++i) {
+        gicFail.in_flight = 1u;
+        armcpu_psci_note_resume_ex(&gicFail, 0);
+    }
+    CHECK(gicFail.powerdowns == 0u &&
+          gicFail.errors == ARMCPU_PSCI_MAX_CONSEC_ERRORS &&
+          gicFail.consec_errors == ARMCPU_PSCI_MAX_CONSEC_ERRORS &&
+          gicFail.disarmed == 1u);
 }
 
 // A simulated set of cores for the debugger rendezvous tests. Time is in ticks of 1 us; every read of the clock advances it one
