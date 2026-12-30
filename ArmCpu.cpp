@@ -397,15 +397,23 @@ enum BootGicSuspendResult {
 
 static bool wakeBootGicFromPowerdown (uintptr_t redistAddr)
 {
-  bool ok = true;
-  if (redistAddr != 0 && (read32 (redistAddr, 0x14) & 6U) != 0) {
-    write32 (redistAddr, 0x14, read32 (redistAddr, 0x14) & ~2U);
-    __asm__ volatile ("dsb sy" ::: "memory");
-    ok = waitClear (redistAddr, 0x14, 4U);
+  if (redistAddr != 0 && !armcpu_sleep_waker_is_awake (read32 (redistAddr, 0x14))) {
+    const uint32_t waker = read32 (redistAddr, 0x14);
+    if ((waker & 2U) != 0) {
+      // GICv3 spec: software MUST NOT clear ProcessorSleep while ChildrenAsleep == 0.
+      if (!armcpu_sleep_waker_can_clear_sleep (waker) && !waitSet (redistAddr, 0x14, 4U)) {
+        return false;
+      }
+      write32 (redistAddr, 0x14, read32 (redistAddr, 0x14) & ~2U);
+      __asm__ volatile ("dsb sy" ::: "memory");
+    }
+    if (!waitClear (redistAddr, 0x14, 6U) || !armcpu_sleep_waker_is_awake (read32 (redistAddr, 0x14))) {
+      return false;
+    }
   }
   uint64_t gval = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (gval) : "memory");
-  return ok;
+  return true;
 }
 
 static BootGicSuspendResult suspendBootGicForPowerdown (uintptr_t distAddr, uintptr_t redistAddr)
@@ -416,6 +424,10 @@ static BootGicSuspendResult suspendBootGicForPowerdown (uintptr_t distAddr, uint
   write32 (redistAddr, 0x14, read32 (redistAddr, 0x14) | 2U);
   __asm__ volatile ("dsb sy" ::: "memory");
   if (!waitSet (redistAddr, 0x14, 4U)) {
+    if (!armcpu_sleep_waker_can_clear_sleep (read32 (redistAddr, 0x14))) {
+      // ChildrenAsleep never asserted: do not violate GICv3 by clearing ProcessorSleep; caller must abort without WFI.
+      return BootGicRollbackTimeout;
+    }
     return wakeBootGicFromPowerdown (redistAddr) ? BootGicTimeout : BootGicRollbackTimeout;
   }
   return BootGicSuspended;

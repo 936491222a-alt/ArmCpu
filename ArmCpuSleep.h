@@ -172,4 +172,16 @@ static inline int armcpu_sleep_gic_ds(uint32_t gicd_ctlr)
     return (gicd_ctlr & (1u << 6)) != 0u;
 }
 
+// GICv3 GICR_WAKER transition guards: bit 1 = ProcessorSleep (0x2), bit 2 = ChildrenAsleep (0x4).
+// Software MUST NOT write ProcessorSleep = 0 while ChildrenAsleep == 0, and wake recovery is complete only when both bits clear.
+static inline int armcpu_sleep_waker_can_clear_sleep(uint32_t waker)
+{
+    return (waker & 0x4u) != 0u;
+}
+
+static inline int armcpu_sleep_waker_is_awake(uint32_t waker)
+{
+    return (waker & 0x6u) == 0u;
+}
+
 #endif

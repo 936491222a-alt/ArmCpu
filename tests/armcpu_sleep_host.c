@@ -198,6 +198,12 @@ static void gicd_restore_and_ds_gates(void)
     CHECK(armcpu_sleep_gic_ds(0xd2u));
     CHECK(armcpu_sleep_gic_ds(0x40u));
     CHECK(!armcpu_sleep_gic_ds(0x12u));
+    CHECK(!armcpu_sleep_waker_can_clear_sleep(0x2u));   /* ProcessorSleep=1, ChildrenAsleep=0 -> forbidden to clear */
+    CHECK(armcpu_sleep_waker_can_clear_sleep(0x6u));    /* ProcessorSleep=1, ChildrenAsleep=1 -> legal to clear */
+    CHECK(armcpu_sleep_waker_is_awake(0x0u));
+    CHECK(!armcpu_sleep_waker_is_awake(0x2u));
+    CHECK(!armcpu_sleep_waker_is_awake(0x4u));
+    CHECK(!armcpu_sleep_waker_is_awake(0x6u));
 }
 
 int main(void)
