@@ -20,7 +20,7 @@ if result.returncode != 0:
     raise SystemExit('FAIL: platform sleep host tests')
 print(result.stdout.strip())
 armcpu = (ROOT / 'ArmCpu.cpp').read_text()
-wait_fn = armcpu[armcpu.index('static void sleepBootWait (void)'):armcpu.index('void ArmCpu::sleepDeepFinish (void)')]
+wait_fn = armcpu[armcpu.index('static void sleepBootWait (void)'):armcpu.index('bool ArmCpu::sleepDeepFinish (void)')]
 suspend_at = wait_fn.index('ARMCPU_PSCI_FN_CPU_SUSPEND')
 before_suspend = wait_fn[:suspend_at]
 for req in ('cleanToMemory (LowResetVectorBase, 0x10000);',
